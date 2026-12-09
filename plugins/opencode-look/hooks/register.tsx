@@ -10,7 +10,7 @@
 //  - padding: a gutter of GUTTER columns on both sides; your text, replies and the footer line up at TEXT;
 //    tool calls, command output, notices and the spinner are inset to match
 import type { EngineInterface, Register, RenderElement, RenderInput } from 'claude-code'
-import { blocks, modelName, seconds } from './markdown'
+import { blocks, modelName, seconds, tableLines } from './markdown'
 import type { Block, Span } from './markdown'
 
 // colour roles, each a key of the theme (what OpenCode's Synthwave '84 sets it to, in opencode.json)
@@ -67,7 +67,7 @@ function span({ Text }: Elements, s: Span, key: string) {
   return (
     <Text key={key} color={color} bold={s.bold} italic={s.italic} strikethrough={s.strike} underline={!!s.link}>
       {s.text}
-      {s.link && s.link !== s.text ? <Text color={MUTED} underline={false}> ({s.link})</Text> : null}
+      {s.link && s.link !== s.text ?<Text color={MUTED} underline={false}> ({s.link})</Text> : null}
     </Text>
   )
 }
@@ -76,16 +76,17 @@ function spans(ui: Elements, list: Span[], prefix: string) {
   return list.map((s, i) => span(ui, s, `${prefix}-${i}`))
 }
 
-/** one block of a reply */
-function block(ui: Elements, b: Block, i: number) {
+/** one block of a reply, `width` cells wide at most; `quiet` draws its text italic and muted, as inside a quote */
+function block(ui: Elements, b: Block, i: number | string, width: number, quiet = false) {
   const { Box, Text, Markdown } = ui
   const key = `b${i}`
   const top = b.gap ? 1 : 0
+  const tone = quiet ? { italic: true, color: MUTED } : {}
   switch (b.kind) {
     case 'heading':
       return (
         <Box key={key} marginTop={top}>
-          <Text bold color={b.level <= 2 ? ACCENT : b.level === 3 ? MARKER : undefined} wrap="wrap">{spans(ui, b.spans, key)}</Text>
+          <Text bold italic={quiet} color={b.level <= 2 ? ACCENT : b.level === 3 ? MARKER : undefined} wrap="wrap">{spans(ui, b.spans, key)}</Text>
         </Box>
       )
     case 'item':
@@ -93,19 +94,37 @@ function block(ui: Elements, b: Block, i: number) {
         <Box key={key} marginTop={top} marginLeft={b.depth * 2} flexDirection="row">
           <Text color={b.ordered ? MARKER : ACCENT}>{b.ordered ? b.marker : b.depth ? '◦' : '•'} </Text>
           <Box flexShrink={1}>
-            <Text wrap="wrap">{spans(ui, b.spans, key)}</Text>
+            <Text {...tone} wrap="wrap">{spans(ui, b.spans, key)}</Text>
           </Box>
         </Box>
       )
     case 'quote':
+      // the bar runs the quote's full height, drawn the way the bar beside your messages is
       return (
-        <Box key={key} marginTop={top} flexDirection="row">
-          <Text color={MUTED}>┃ </Text>
-          <Box flexShrink={1}>
-            <Text italic color={MUTED} wrap="wrap">{spans(ui, b.spans, key)}</Text>
+        <Box key={key} marginTop={top} flexDirection="column" position="relative" paddingLeft={2}>
+          <Box position="absolute" top={0} left={0} bottom={0} width={1} overflow="hidden" flexDirection="column">
+            <Text color={MUTED}>{Array.from({ length: BAR_ROWS }, () => '┃').join('\n')}</Text>
           </Box>
+          {b.children.map((c, j) => block(ui, c, `${i}-${j}`, width - 2, true))}
         </Box>
       )
+    case 'table': {
+      // drawn here, not by the engine's Markdown, which sizes a table to the whole terminal and so overflows the
+      // gutter by TEXT + GUTTER cells; too narrow for even one cell a column, the engine draws it after all
+      const lines = tableLines(b, width)
+      if (!lines) return <Box key={key} marginTop={top}><Markdown text={b.text} /></Box>
+      return (
+        <Box key={key} marginTop={top} flexDirection="column">
+          {lines.map((line, y) => (
+            <Text key={`${key}-${y}`} wrap="truncate-end">
+              {line.map((p, x) =>
+                p.frame ? <Text key={`${key}-${y}-${x}`} color={MUTED}>{p.text}</Text> : span(ui, p, `${key}-${y}-${x}`),
+              )}
+            </Text>
+          ))}
+        </Box>
+      )
+    }
     case 'rule':
       return <Box key={key} marginTop={top}><Text color={MUTED}>{'─'.repeat(40)}</Text></Box>
     case 'raw':
@@ -113,7 +132,7 @@ function block(ui: Elements, b: Block, i: number) {
     case 'para':
       return (
         <Box key={key} marginTop={top}>
-          <Text wrap="wrap">{spans(ui, b.spans, key)}</Text>
+          <Text {...tone} wrap="wrap">{spans(ui, b.spans, key)}</Text>
         </Box>
       )
   }
@@ -152,7 +171,7 @@ export const register: Register = (on) => {
     const { Box } = ui
     return (
       <Box flexDirection="column" paddingLeft={TEXT} paddingRight={GUTTER}>
-        {blocks(e.props.text).map((b, i) => block(ui, b, i))}
+        {blocks(e.props.text).map((b, i) => block(ui, b, i, (e.viewport?.columns ?? 80) - TEXT - GUTTER))}
       </Box>
     )
   })

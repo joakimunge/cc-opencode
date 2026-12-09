@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { blocks, inline, modelName, seconds } from './markdown'
+import { blocks, inline, modelName, seconds, tableLines } from './markdown'
 
 test('inline marks: bold, italic, code, strike, links', () => {
   expect(inline('Run **`npm test`** now')).toEqual([
@@ -32,12 +32,42 @@ test('blocks: heading, paragraph, list, fence, table, quote', () => {
     '```ts', 'const x = 1', '```', '', '| a | b |', '|---|---|', '| 1 | 2 |', '', '> careful',
   ].join('\n')
   const list = blocks(md)
-  expect(list.map((b) => b.kind)).toEqual(['heading', 'para', 'item', 'item', 'item', 'raw', 'raw', 'quote'])
+  expect(list.map((b) => b.kind)).toEqual(['heading', 'para', 'item', 'item', 'item', 'raw', 'table', 'quote'])
   expect(list.map((b) => b.gap)).toEqual([false, true, true, false, false, true, true, true])
   expect(list[1]).toMatchObject({ spans: [{ text: 'First line same paragraph.' }] })
   expect(list[4]).toMatchObject({ kind: 'item', depth: 1, ordered: false })
   expect(list[5]).toMatchObject({ text: '```ts\nconst x = 1\n```' })
   expect(list[6]).toMatchObject({ text: '| a | b |\n|---|---|\n| 1 | 2 |' })
+})
+
+test('a table is drawn within the width it is given', () => {
+  const md = [
+    '| Check | Result |', '|---|---|',
+    '| Unit tests (`npm test`) | 214 passed in 38 s, none skipped, across the four packages of the workspace |',
+    '| Lint | 3 warnings, all in generated files; see [the log](https://example.com/build/42) for the full list |',
+  ].join('\n')
+  const t = blocks(md)[0]
+  if (t?.kind !== 'table') throw new Error('not a table')
+  for (const width of [120, 60, 30]) {
+    const lines = tableLines(t, width) ?? []
+    const widthsOf = lines.map((l) => Array.from(l.map((p) => p.text).join('')).length)
+    expect(new Set(widthsOf).size).toBe(1)
+    expect(widthsOf[0]).toBeLessThanOrEqual(width)
+  }
+  expect(tableLines(t, 6)).toBeUndefined()
+})
+
+test('a quote keeps its paragraphs and lists', () => {
+  const md = [
+    '> Hi there.', '>', '> The `config` file sets:', '>', '> - `cache` to `on`;', '> - `retries` to `3`.',
+    '>', '> 1. one', '> 2. two', '', 'after',
+  ].join('\n')
+  const list = blocks(md)
+  expect(list.map((b) => b.kind)).toEqual(['quote', 'para'])
+  const q = list[0]
+  if (q?.kind !== 'quote') throw new Error('not a quote')
+  expect(q.children.map((b) => b.kind)).toEqual(['para', 'para', 'item', 'item', 'item', 'item'])
+  expect(q.children.map((b) => b.gap)).toEqual([false, true, true, false, true, false])
 })
 
 test('a wrapped list item keeps its continuation line', () => {

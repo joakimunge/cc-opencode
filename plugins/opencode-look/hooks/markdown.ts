@@ -8,10 +8,15 @@ export type Block = { gap: boolean } & (
   | { kind: 'heading'; level: number; spans: Span[] }
   | { kind: 'para'; spans: Span[] }
   | { kind: 'item'; marker: string; ordered: boolean; depth: number; spans: Span[] }
-  | { kind: 'quote'; spans: Span[] }
+  | { kind: 'quote'; children: Block[] }
   | { kind: 'rule' }
   | { kind: 'raw'; text: string }
+  | ({ kind: 'table' } & Table)
 )
+
+export type Align = 'left' | 'center' | 'right'
+/** a Markdown table: the header row, the body rows, each cell's spans */
+export type Table = { align: Align[]; head: Span[][]; rows: Span[][][]; text: string }
 
 type Style = Omit<Span, 'text'>
 
@@ -36,7 +41,8 @@ export function blocks(md: string): Block[] {
   }
   const flush = () => {
     if (para.length) push({ kind: 'para', spans: inline(para.join(' ')), gap })
-    if (quote.length) push({ kind: 'quote', spans: inline(quote.join(' ')), gap })
+    // a quote holds Markdown of its own: its paragraphs, lists and blank lines are kept
+    if (quote.length) push({ kind: 'quote', children: blocks(quote.join('\n')), gap })
     para = []
     quote = []
   }
@@ -66,7 +72,7 @@ export function blocks(md: string): Block[] {
       let j = i + 1
       while (j < lines.length && (lines[j] ?? '').includes('|')) body.push(lines[j++] ?? '')
       i = j - 1
-      push({ kind: 'raw', text: body.join('\n'), gap: true })
+      push({ kind: 'table', ...table(body), gap: true })
       gap = true
       continue
     }
@@ -113,6 +119,171 @@ export function blocks(md: string): Block[] {
     para.push(line.trim())
   }
   flush()
+  return out
+}
+
+/** the cells of one table row: split on unescaped pipes, the outer pipes dropped */
+function cells(line: string): string[] {
+  const out: string[] = []
+  let cur = ''
+  let code = false
+  const s = line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '')
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i] ?? ''
+    if (c === '\\' && s[i + 1] === '|') {
+      cur += '|'
+      i++
+    } else if (c === '`') {
+      code = !code
+      cur += c
+    } else if (c === '|' && !code) {
+      out.push(cur.trim())
+      cur = ''
+    } else cur += c
+  }
+  out.push(cur.trim())
+  return out
+}
+
+/** a table's lines (header, rule, body) parsed into cells */
+export function table(lines: string[]): Table {
+  const head = cells(lines[0] ?? '')
+  const align = cells(lines[1] ?? '').map((c): Align =>
+    c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : 'left',
+  )
+  const n = head.length
+  // a link's target is written out after its text here, where the cell's width counts it (a reply's span adds it
+  // when drawn, which a table's measure would miss)
+  const spell = (list: Span[]): Span[] =>
+    merge(
+      list.flatMap((s): Span[] => {
+        if (!s.link || s.link === s.text) return [s]
+        const { link, ...style } = s
+        return [{ ...s, link: s.text }, { ...style, text: ` (${link})` }]
+      }),
+    )
+  const fit = (row: string[]) => Array.from({ length: n }, (_, k) => spell(inline(row[k] ?? '')))
+  return {
+    align: Array.from({ length: n }, (_, k) => align[k] ?? 'left'),
+    head: fit(head),
+    rows: lines.slice(2).map((l) => fit(cells(l))),
+    text: lines.join('\n'),
+  }
+}
+
+/** a span drawn as part of a table's frame, or as a cell's padding */
+export type Piece = Span & { frame?: true }
+/** one terminal row of a drawn table */
+export type Line = Piece[]
+
+const cellWidth = (t: string) => Array.from(t).length
+const spanWidth = (list: Span[]) => list.reduce((w, s) => w + cellWidth(s.text), 0)
+
+/** a cell's spans wrapped into rows of at most `width` cells, breaking at spaces, and inside a word too long for a row */
+export function wrap(list: Span[], width: number): Span[][] {
+  const words: Span[][] = [[]]
+  for (const s of list) {
+    for (const [k, part] of s.text.split(/ +/).entries()) {
+      if (k > 0) words.push([])
+      if (part) (words[words.length - 1] as Span[]).push({ ...s, text: part })
+    }
+  }
+  const rows: Span[][] = [[]]
+  let used = 0
+  for (let word of words.filter((w) => w.length)) {
+    let w = spanWidth(word)
+    if (used && used + 1 + w > width) {
+      rows.push([])
+      used = 0
+    }
+    while (w > width - used) {
+      // a word longer than the row: cut it at the row's end
+      const row = rows[rows.length - 1] as Span[]
+      if (used) row.push({ ...(word[0] as Span), text: ' ' })
+      let room = width - used - (used ? 1 : 0)
+      const rest: Span[] = []
+      for (const s of word) {
+        const chars = Array.from(s.text)
+        if (room > 0) row.push({ ...s, text: chars.slice(0, room).join('') })
+        if (chars.length > room) rest.push({ ...s, text: chars.slice(Math.max(room, 0)).join('') })
+        room -= chars.length
+      }
+      rows.push([])
+      used = 0
+      word = rest
+      w = spanWidth(word)
+    }
+    if (!w) continue
+    const row = rows[rows.length - 1] as Span[]
+    if (used) row.push({ ...(word[0] as Span), text: ' ' })
+    row.push(...word)
+    used += (used ? 1 : 0) + w
+  }
+  return rows.map(merge)
+}
+
+/** column widths that fit `room` cells of content: each column as wide as it wants if all fit, else shrunk toward
+ *  its longest word, the space left shared out by what each still wants */
+export function widths(t: Table, room: number): number[] {
+  const all = [t.head, ...t.rows]
+  const n = t.head.length
+  const want = Array.from({ length: n }, (_, k) => Math.max(1, ...all.map((r) => spanWidth(r[k] ?? []))))
+  if (want.reduce((a, b) => a + b, 0) <= room) return want
+  const word = Array.from({ length: n }, (_, k) =>
+    Math.min(want[k] ?? 1, Math.max(1, ...all.flatMap((r) => (r[k] ?? []).flatMap((s) => s.text.split(/ +/).map(cellWidth))))),
+  )
+  // the longest words alone overflow: give each column a share of the room by what it wants
+  let base = word
+  if (word.reduce((a, b) => a + b, 0) > room) {
+    const total = want.reduce((a, b) => a + b, 0)
+    base = want.map((w) => Math.max(1, Math.floor((w * room) / total)))
+  }
+  const left = room - base.reduce((a, b) => a + b, 0)
+  const extra = want.map((w, k) => Math.max(0, w - (base[k] ?? 0)))
+  const extraTotal = extra.reduce((a, b) => a + b, 0)
+  const out = base.map((b, k) => b + (extraTotal ? Math.floor(((extra[k] ?? 0) * left) / extraTotal) : 0))
+  // the cells lost to rounding go to the columns that still want them, widest wish first
+  let spare = room - out.reduce((a, b) => a + b, 0)
+  for (const k of [...out.keys()].sort((a, b) => (extra[b] ?? 0) - (extra[a] ?? 0))) {
+    if (spare <= 0) break
+    if ((out[k] ?? 0) < (want[k] ?? 0)) {
+      out[k] = (out[k] ?? 0) + 1
+      spare--
+    }
+  }
+  return out
+}
+
+/** a table drawn in box-drawing characters within `width` terminal cells; undefined when even one cell per column
+ *  does not fit */
+export function tableLines(t: Table, width: number): Line[] | undefined {
+  const n = t.head.length
+  const room = width - (3 * n + 1)
+  if (room < n) return undefined
+  const w = widths(t, room)
+  const frame = (text: string): Piece => ({ text, frame: true })
+  const rule = (l: string, m: string, r: string): Line => [frame(l + w.map((c) => '─'.repeat(c + 2)).join(m) + r)]
+  const row = (cellsOf: Span[][], bold: boolean): Line[] => {
+    const wrapped = cellsOf.map((c, k) => wrap(bold ? c.map((s) => ({ ...s, bold: true as const })) : c, w[k] ?? 1))
+    const height = Math.max(1, ...wrapped.map((c) => c.length))
+    return Array.from({ length: height }, (_, y) => {
+      const line: Line = [frame('│')]
+      wrapped.forEach((c, k) => {
+        const spans = c[y] ?? []
+        const pad = (w[k] ?? 1) - spanWidth(spans)
+        const align = bold ? 'center' : t.align[k]
+        const before = align === 'right' ? pad : align === 'center' ? Math.floor(pad / 2) : 0
+        line.push({ text: ' '.repeat(before + 1) }, ...spans, { text: ' '.repeat(pad - before + 1) }, frame('│'))
+      })
+      return line
+    })
+  }
+  const out: Line[] = [rule('┌', '┬', '┐'), ...row(t.head, true), rule('├', '┼', '┤')]
+  t.rows.forEach((r, k) => {
+    if (k) out.push(rule('├', '┼', '┤'))
+    out.push(...row(r, false))
+  })
+  out.push(rule('└', '┴', '┘'))
   return out
 }
 
